@@ -1350,38 +1350,152 @@ def aspnet_routes(text: str, rel: str) -> tuple[list[dict], list[dict]]:
     return backend, pages
 
 
+def _mask_kotlin_comments(text: str) -> str:
+    """Blank Kotlin comments (block comments nest) preserving offsets/strings."""
+    out, i, n = list(text), 0, len(text)
+    while i < n:
+        if text.startswith('"""', i):  # raw string: no escapes or templates resolved here
+            end = text.find('"""', i + 3)
+            i = n if end == -1 else end + 3
+        elif text[i] in "\"'":
+            quote, i = text[i], i + 1
+            while i < n and text[i] != "\n":
+                if text[i] == "\\":
+                    i += 1
+                elif text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif text.startswith("/*", i):
+            depth = 0
+            while i < n:
+                if text.startswith("/*", i):
+                    depth, step = depth + 1, 2
+                elif text.startswith("*/", i):
+                    depth, step = depth - 1, 2
+                else:
+                    step = 1
+                for j in range(i, min(i + step, n)):
+                    if text[j] != "\n":
+                        out[j] = " "
+                i += step
+                if depth == 0:
+                    break
+        else:
+            i += 1
+    return "".join(out)
+
+
 def spring_routes(text: str, rel: str) -> list[dict]:
-    """Heuristic inventory of literal Spring MVC annotation mappings."""
-    # Preserve offsets while removing comments, but retain quoted strings.
-    tokens = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
-    text = tokens.sub(lambda m: m[0] if m[0].startswith('"') else
-                      re.sub(r"[^\n]", " ", m[0]), text)
-    mapping = re.compile(r'@(?:org\.springframework\.web\.bind\.annotation\.)?'
-                         r'(Get|Post|Put|Delete|Patch|Request)Mapping\b'
-                         r'(?:\s*\(((?:"(?:\\.|[^"\\])*"|[^()"])*)\))?')
-    boundaries = re.compile(r'\b(?:class|interface|record)\s+\w+[^;{]*\{')
+    """Heuristic inventory of literal Spring MVC annotation mappings.
+
+    Java behaviour is unchanged. Kotlin (``.kt``) is conservative: a mapping
+    annotation only counts when it is fully qualified or imported from
+    ``org.springframework.web.bind.annotation`` (aliases included), so
+    unrelated Kotlin files and same-named custom annotations are ignored.
+    Kotlin ``[...]`` path/value arrays are supported; constant references and
+    string templates are reported as ``(dynamic path)`` instead of guessed.
+    Reactive/functional DSLs (e.g. WebFlux ``router { }``) are not claimed.
+    """
+    kotlin = rel.lower().endswith(".kt")
+    if kotlin:
+        text = _mask_kotlin_comments(text)
+    else:
+        # Preserve offsets while removing comments, but retain quoted strings.
+        tokens = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+        text = tokens.sub(lambda m: m[0] if m[0].startswith('"') else
+                          re.sub(r"[^\n]", " ", m[0]), text)
+    verbs = ("Get", "Post", "Put", "Delete", "Patch", "Request")
+    # annotation name -> verb, for Kotlin imports/aliases actually present
+    imported: dict[str, str] = {}
+    if kotlin:
+        for m in re.finditer(
+                r'(?m)^\s*import\s+org\.springframework\.web\.bind\.annotation\.'
+                r'(\*|' + "|".join(v + "Mapping" for v in verbs) + r')'
+                r'(?:\s+as\s+(\w+))?\s*$', text):
+            if m[1] == "*":
+                imported.update({v + "Mapping": v for v in verbs})
+            else:
+                imported[m[2] or m[1]] = m[1][:-len("Mapping")]
+    names = "|".join(re.escape(name) for name in sorted(imported, key=len, reverse=True))
+    plain = names if kotlin else "(?:" + "|".join(verbs) + ")Mapping"
+    mapping = re.compile(
+        r'@(?:org\.springframework\.web\.bind\.annotation\.('
+        + "|".join(verbs) + r')Mapping\b|(' + (plain or r'(?!)') + r')\b)'
+        r'(?:\s*\(((?:"(?:\\.|[^"\\])*"|[^()"])*)\))?') if not kotlin or names or \
+        "org.springframework.web.bind.annotation." in text else None
+    if mapping is None:
+        return []
+    boundaries = re.compile(
+        r'\b(?:class|interface|record)\s+\w+[^;{]*\{'
+        + (r'|\bobject\s+\w+[^;{]*\{|\bcompanion\s+object\s*(?::[^{]*)?\{' if kotlin else ""))
     events = sorted([(m.start(), "mapping", m) for m in mapping.finditer(text)] +
                     [(m.start(), "class", m) for m in boundaries.finditer(text)])
     prefixes = [""]
     pending = None
     routes = []
 
+    def literal(raw):
+        # A Kotlin string template is not a literal path; \$ is a literal dollar.
+        if kotlin and re.search(r'(?<!\\)\$(?:[A-Za-z_]|\{)', raw):
+            return "(dynamic path)"
+        return raw.replace("\\$", "$") if kotlin else raw
+
     def paths(args):
-        match = re.search(r'\b(?:path|value)\s*=\s*(\{[^}]*\}|"(?:\\.|[^"\\])*")', args)
-        if match:
-            value = match[1]
+        named = re.search(r'\b(?:path|value)\s*=', args)
+        if named:
+            rest = args[named.end():].lstrip()
+            value_match = re.match(r'\[[^\]]*\]|\{[^}]*\}|"(?:\\.|[^"\\])*"', rest)
+            if not value_match:
+                return ["(dynamic path)"]  # constant/expression reference
+            value = value_match[0]
+            if rest[value_match.end():].lstrip().startswith("+"):
+                return ["(dynamic path)"]  # concatenated, not resolved
         else:
             value = args.strip()
-            if not value.startswith(('"', '{')):
+            if not value.startswith(('"', '{', '[')):
                 return [""] if not value or re.match(r'\w+\s*=', value) else ["(dynamic path)"]
-            value = re.match(r'\{(?: "(?:\\.|[^"\\])*"|[^}])*\}|"(?:\\.|[^"\\])*"', value, re.X)
-            value = value[0] if value else ""
-        return re.findall(r'"((?:\\.|[^"\\])*)"', value) or [""]
+            value_match = re.match(r'\[[^\]]*\]|\{(?: "(?:\\.|[^"\\])*"|[^}])*\}|"(?:\\.|[^"\\])*"',
+                                   value, re.X)
+            value = value_match[0] if value_match else ""
+            if value_match and args.strip()[value_match.end():].lstrip().startswith("+"):
+                return ["(dynamic path)"]
+        found = [literal(p) for p in re.findall(r'"((?:\\.|[^"\\])*)"', value)]
+        if value[:1] in "[{":
+            # Any non-literal array element (constant, template handled above)
+            # is labelled rather than silently dropped.
+            residue = re.sub(r'"(?:\\.|[^"\\])*"', "", value[1:-1]).strip(" \t\r\n,")
+            if residue:
+                found.append("(dynamic path)")
+            return found or [""]
+        return found or [""]
+
+    def verb_of(m):
+        if m[1]:
+            return m[1]
+        return imported.get(m[2], m[2][:-len("Mapping")])
+
+    def args_of(m):
+        return m[3] or ""
 
     def emit(m):
-        args = m[2] or ""
-        methods = [m[1].upper()] if m[1] != "Request" else (
-            re.findall(r'\bRequestMethod\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE)\b', args) or ["*"])
+        args = args_of(m)
+        if verb_of(m) != "Request":
+            methods = [verb_of(m).upper()]
+        else:
+            methods = re.findall(
+                r'\bRequestMethod\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE)\b', args)
+            if not methods and kotlin:
+                # method = [GET, POST] with RequestMethod members imported.
+                segment = re.search(r'\bmethod\s*=\s*\[([^\]]*)\]', args)
+                if segment:
+                    methods = re.findall(
+                        r'\b(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE)\b', segment[1])
+            methods = methods or ["*"]
         for prefix in prefixes:
             for path in paths(args):
                 route = "/" + "/".join(part.strip("/") for part in (prefix, path) if part.strip("/"))
@@ -1390,7 +1504,7 @@ def spring_routes(text: str, rel: str) -> list[dict]:
 
     for _, kind, m in events:
         if kind == "class":
-            prefixes = paths(pending[2] or "") if pending and pending[1] == "Request" and not re.search(
+            prefixes = paths(args_of(pending)) if pending and verb_of(pending) == "Request" and not re.search(
                 r'[;{}]', text[pending.end():m.start()]) else [""]
             pending = None
         else:
@@ -1416,7 +1530,7 @@ def find_routes(root: Path, files: list[Path], texts: dict[Path, str]) -> dict:
         text = texts.get(p, "")
         if not text:
             continue
-        if ext == ".java":
+        if ext in (".java", ".kt"):
             backend.extend(spring_routes(text, rel))
         stem = p.stem.lower()
         if f"/{rel}".endswith("/config/routes.rb"):
@@ -1541,11 +1655,12 @@ LLM_OUTPUT_VAR = (
 
 # Each rule: id, category, exts (None = any), regex, note, [file_requires regex], [secret: bool]
 RULES = [
-    ("spring-permit-all", "Authorization", {".java"}, R(r"\.permitAll\s*\("), "Review matcher and filter-chain order; public routes may be intentional."),
-    ("spring-method-auth", "Authorization", {".java"}, R(r"@PreAuthorize\b|@EnableMethodSecurity\b"), "Check method security activation, proxy boundaries and sibling operations."),
-    ("spring-query-concat", "SQL injection", {".java"}, R(r'(?:create(?:Native)?Query|@Query|queryForObject|executeQuery)\s*\(\s*"[^"]*"\s*\+'), "Trace concatenated query input; use bound parameters."),
+    ("spring-permit-all", "Authorization", {".java", ".kt"}, R(r"\.permitAll\s*\(|authorize\([^)]*,\s*permitAll\s*\)"), "Review matcher and filter-chain order; public routes may be intentional."),
+    ("spring-method-auth", "Authorization", {".java", ".kt"}, R(r"@PreAuthorize\b|@EnableMethodSecurity\b"), "Check method security activation, proxy boundaries and sibling operations."),
+    ("spring-query-concat", "SQL injection", {".java", ".kt"}, R(r'(?:create(?:Native)?Query|@Query|queryForObject|executeQuery)\s*\(\s*"[^"]*"\s*\+'), "Trace concatenated query input; use bound parameters."),
+    ("spring-query-template", "SQL injection", {".kt"}, R(r'(?:create(?:Native)?Query|@Query|queryForObject|executeQuery)\s*\(\s*(?:value\s*=\s*)?"[^"]*\$(?:[A-Za-z_]\w*|\{)'), "Kotlin string template in a query: use bound parameters, not interpolation."),
     ("spring-actuator-exposure", "Misconfiguration", CONF, R(r'(?:management\.endpoints\.web\.exposure\.include|include)\s*[:=]\s*["\x27]?\*'), "Check actuator exposure, management network and authorization."),
-    ("spring-deserialization", "Unsafe deserialization", {".java"}, R(r'ObjectInputStream|\.readObject\s*\(|\.activateDefaultTyping\s*\(|\.enableDefaultTyping\s*\('), "Trace untrusted serialized input and type restrictions."),
+    ("spring-deserialization", "Unsafe deserialization", {".java", ".kt"}, R(r'ObjectInputStream|\.readObject\s*\(|\.activateDefaultTyping\s*\(|\.enableDefaultTyping\s*\('), "Trace untrusted serialized input and type restrictions."),
 
     # --- XSS ---
     ("xss-react-dangerous", "XSS", JS, R(r"dangerouslySetInnerHTML"), "Raw HTML into React: is the value attacker-influenced and sanitized on the final HTML?"),
@@ -2234,8 +2349,20 @@ def _mask_comments(text: str, ext: str) -> str:
             i = stop
             continue
         if block and text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            stop = n if end == -1 else end + 2
+            if ext == ".kt":  # Kotlin block comments nest
+                depth, stop = 0, i
+                while stop < n:
+                    if text.startswith("/*", stop):
+                        depth, stop = depth + 1, stop + 2
+                    elif text.startswith("*/", stop):
+                        depth, stop = depth - 1, stop + 2
+                        if depth == 0:
+                            break
+                    else:
+                        stop += 1
+            else:
+                end = text.find("*/", i + 2)
+                stop = n if end == -1 else end + 2
             for j in range(i, stop):
                 if text[j] != "\n":
                     out[j] = " "
@@ -2253,6 +2380,11 @@ def _mask_comments(text: str, ext: str) -> str:
                     out[i] = " "
                     i += 1
                 continue
+        if ext == ".kt" and text.startswith('"""', i):
+            end = text.find('"""', i + 3)
+            i = n if end == -1 else end + 3
+            prev = '"'
+            continue
         if ch in "\"'`":
             # Python triple-quoted strings (docstrings) may span lines.
             if ext in PY and ch in "\"'" and text.startswith(ch * 3, i):

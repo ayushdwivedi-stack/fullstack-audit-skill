@@ -1,4 +1,11 @@
-# Java Spring Boot (Spring MVC and Spring Security)
+# Java/Kotlin Spring Boot (Spring MVC and Spring Security)
+
+## Kotlin differences
+- Annotation-based Kotlin controllers use the same Spring MVC mappings as Java, but array arguments use square brackets (`@RequestMapping(path = ["/a", "/b"], method = [RequestMethod.GET])`) and imports may alias an annotation (`import ...GetMapping as Get`). Recon only counts Kotlin mappings that are fully qualified or imported from `org.springframework.web.bind.annotation`, so same-named custom annotations in unrelated `.kt` files are ignored.
+- Kotlin string templates (`"/v$version/items"`) and constant references (`Paths.BASE`) in a mapping are not literal paths; recon labels them `(dynamic path)` — resolve the constant/template manually before treating the route inventory as complete.
+- Kotlin block comments nest (`/* outer /* inner */ still a comment */`); a mapping inside one is not a route.
+- The Kotlin security DSL writes `authorize(anyRequest, permitAll)` instead of the Java-style `.permitAll()` chain; both are the same broad-permit lead. `@PreAuthorize`, query concatenation/interpolation (`" ... $id"` in a query string is the Kotlin form of concatenation), and JVM deserialization leads apply to Kotlin exactly as to Java.
+- Functional/reactive routing (`router { GET(...) }`, WebFlux/coRouter DSLs) is not inventoried by recon; do not claim coverage for it — read those route definitions manually.
 
 ## Authentication and authorization
 - Inspect SecurityFilterChain beans, their @Order and securityMatcher scope; older applications may use WebSecurityConfigurerAdapter. Within a chain the first matching authorization rule wins. Broad permitAll rules before narrower protected rules can expose sensitive handlers. Check unmatched requests and fallback chains.
